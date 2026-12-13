@@ -1,30 +1,58 @@
 import React, { useEffect, useState } from 'react';
+import type { Task, TaskInputOptions, TaskPriority } from '../types';
+import { parseDeadlineKey } from '../utils/date';
 import { CloseIcon, PlusIcon } from './Icons';
 
 interface Props {
   open: boolean;
   maxLength: number;
   submitting: boolean;
-  onSubmit: (title: string) => Promise<boolean>;
+  initialDeadline?: string | null;
+  editingTask?: Task | null;
+  onSubmit: (title: string, options?: TaskInputOptions) => Promise<boolean>;
   onClose: () => void;
 }
 
-export default function TaskModal({ open, maxLength, submitting, onSubmit, onClose }: Props) {
+export default function TaskModal({
+  open,
+  maxLength,
+  submitting,
+  initialDeadline = null,
+  editingTask = null,
+  onSubmit,
+  onClose,
+}: Props) {
   const [title, setTitle] = useState('');
+  const [priority, setPriority] = useState<TaskPriority>('medium');
+  const [deadline, setDeadline] = useState('');
   const [localError, setLocalError] = useState('');
 
   useEffect(() => {
     if (!open) {
       setTitle('');
+      setPriority('medium');
+      setDeadline('');
       setLocalError('');
       return;
     }
+
+    if (editingTask) {
+      setTitle(editingTask.title);
+      setPriority(editingTask.priority ?? 'medium');
+      setDeadline(parseDeadlineKey(editingTask.deadline) ?? '');
+    } else {
+      setTitle('');
+      setPriority('medium');
+      setDeadline(initialDeadline ?? '');
+    }
+    setLocalError('');
+
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape' && !submitting) onClose();
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, submitting, onClose]);
+  }, [open, submitting, onClose, initialDeadline, editingTask]);
 
   if (!open) return null;
 
@@ -40,12 +68,16 @@ export default function TaskModal({ open, maxLength, submitting, onSubmit, onClo
       return;
     }
     setLocalError('');
-    const ok = await onSubmit(trimmed);
+    const ok = await onSubmit(trimmed, {
+      priority,
+      deadline: deadline.trim() ? deadline.trim() : null,
+    });
     if (ok) {
-      setTitle('');
       onClose();
     }
   }
+
+  const isEditing = Boolean(editingTask);
 
   return (
     <div
@@ -64,9 +96,13 @@ export default function TaskModal({ open, maxLength, submitting, onSubmit, onClo
         <div className="modal-header modal-header--bordered">
           <div>
             <h3 id="task-modal-title" className="modal-title">
-              Create new task
+              {isEditing ? 'Edit task details' : 'Create new task'}
             </h3>
-            <p className="modal-subtitle">Add an assignment, reading, or study goal to your list.</p>
+            <p className="modal-subtitle">
+              {isEditing
+                ? 'Update title, priority level, or deadline.'
+                : 'Add an assignment, priority, and optional deadline.'}
+            </p>
           </div>
           <button
             type="button"
@@ -108,6 +144,35 @@ export default function TaskModal({ open, maxLength, submitting, onSubmit, onClo
             )}
           </div>
 
+          <div className="modal-two-col">
+            <div className="form-group">
+              <label htmlFor="modal-task-priority">Priority</label>
+              <select
+                id="modal-task-priority"
+                className="select-control select-control--full"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as TaskPriority)}
+                disabled={submitting}
+              >
+                <option value="high">High Priority</option>
+                <option value="medium">Medium Priority</option>
+                <option value="low">Low Priority</option>
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="modal-task-deadline">Deadline (optional)</label>
+              <input
+                id="modal-task-deadline"
+                type="date"
+                className="input-control"
+                value={deadline}
+                onChange={(e) => setDeadline(e.target.value)}
+                disabled={submitting}
+              />
+            </div>
+          </div>
+
           <div className="modal-footer">
             <button
               type="button"
@@ -119,14 +184,16 @@ export default function TaskModal({ open, maxLength, submitting, onSubmit, onClo
             </button>
             <button
               type="submit"
-              className="btn btn-primary"
+              className="btn btn-neon"
               disabled={submitting || !title.trim()}
             >
               {submitting ? (
                 <>
                   <span className="spinner spinner--sm" aria-hidden="true" />
-                  Adding…
+                  Saving…
                 </>
+              ) : isEditing ? (
+                'Save changes'
               ) : (
                 <>
                   <PlusIcon size={16} />

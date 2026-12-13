@@ -1,9 +1,26 @@
 /**
- * TaskManager — the main authenticated workspace with Dashboard, Navigation,
- * Task List/Table views, filtering, sorting, and full CRUD actions.
+ * TaskManager — the authenticated StudyFlow productivity workspace.
+ * Coordinates Dashboard, Task Management (List & Table), Calendar,
+ * Study Analytics, Voice Assistant, Thank You experience, Settings, and Profile.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { NavView, Task, TaskApi, TaskSort, ToastItem, ViewMode } from '../types';
+import type {
+  NavView,
+  Task,
+  TaskApi,
+  TaskFilterPriority,
+  TaskFilterStatus,
+  TaskInputOptions,
+  TaskPriority,
+  TaskSort,
+  ToastItem,
+  UserPreferences,
+  ViewMode,
+} from '../types';
+import { getPriorityRank, isTaskOverdue, parseDeadlineKey } from '../utils/date';
+import { studyAudio } from '../utils/audioEngine';
+import AnalyticsView from './AnalyticsView';
+import CalendarView from './CalendarView';
 import ConfirmDialog from './ConfirmDialog';
 import DashboardView from './DashboardView';
 import {
@@ -19,10 +36,14 @@ import {
   TableIcon,
 } from './Icons';
 import Navbar from './Navbar';
+import ProfileView from './ProfileView';
+import SettingsView from './SettingsView';
 import Sidebar from './Sidebar';
 import TaskItem from './TaskItem';
 import TaskModal from './TaskModal';
 import TaskTable from './TaskTable';
+import ThankYouView from './ThankYouView';
+import VoiceAssistantView from './VoiceAssistantView';
 
 interface Props {
   api: TaskApi;
@@ -34,20 +55,36 @@ const MAX_TITLE_LENGTH = 200;
 
 export default function TaskManager({ api, username, onSignOut }: Props) {
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [preferences, setPreferences] = useState<UserPreferences>({
+    dailyGoal: 5,
+    studyFocusMinutes: 25,
+    reducedMotion: false,
+    voiceEnabled: true,
+    ambientSoundEnabled: false,
+    soundEffectsEnabled: true,
+  });
   const [loading, setLoading] = useState(true);
+  const [savingPrefs, setSavingPrefs] = useState(false);
   const [error, setError] = useState('');
+
+  // Quick add form state
   const [newTitle, setNewTitle] = useState('');
+  const [newPriority, setNewPriority] = useState<TaskPriority>('medium');
+  const [newDeadline, setNewDeadline] = useState('');
   const [adding, setAdding] = useState(false);
 
-  // Navigation & view controls
+  // Navigation & filtering
   const [activeView, setActiveView] = useState<NavView>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<TaskFilterStatus>('all');
+  const [priorityFilter, setPriorityFilter] = useState<TaskFilterPriority>('all');
   const [sortBy, setSortBy] = useState<TaskSort>('newest');
   const [viewMode, setViewMode] = useState<ViewMode>('list');
 
   // Modals & toasts
   const [newTaskModalOpen, setNewTaskModalOpen] = useState(false);
+  const [modalInitialDeadline, setModalInitialDeadline] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimers = useRef<number[]>([]);
@@ -58,6 +95,10 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
     };
   }, []);
 
+  useEffect(() => {
+    studyAudio.setSfxEnabled(preferences.soundEffectsEnabled ?? true);
+  }, [preferences.soundEffectsEnabled]);
+
   const pushToast = useCallback((message: string, variant: ToastItem['variant'] = 'success') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-2), { id, message, variant }]);
@@ -67,14 +108,18 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
     toastTimers.current.push(timer);
   }, []);
 
-  // Wrap in useCallback so it can be a stable dep for useEffect
-  const loadTasks = useCallback(async () => {
+  const loadWorkspace = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const list = await api.getTasks();
-      // Newest first by default
+      const [list, prefs] = await Promise.all([
+        api.getTasks(),
+        api.getPreferences ? api.getPreferences().catch(() => null) : Promise.resolve(null),
+      ]);
       setTasks([...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      if (prefs) {
+        setPreferences((prev) => ({ ...prev, ...prefs }));
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load tasks.');
     } finally {
@@ -82,12 +127,14 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
     }
   }, [api]);
 
-  // Load tasks on mount
   useEffect(() => {
-    loadTasks();
-  }, [loadTasks]);
+    loadWorkspace();
+  }, [loadWorkspace]);
 
-  async function createTaskByTitle(rawTitle: string): Promise<boolean> {
+  async function createTaskWithOptions(
+    rawTitle: string,
+    options?: TaskInputOptions,
+  ): Promise<boolean> {
     const title = rawTitle.trim();
     if (!title) return false;
     if (title.length > MAX_TITLE_LENGTH) {
@@ -98,8 +145,11 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
     setAdding(true);
     setError('');
     try {
-      const task = await api.createTask(title);
+      const task = await api.createTask(title, options);
       setTasks((prev) => [task, ...prev]);
+      if (preferences.soundEffectsEnabled) {
+        studyAudio.playChime('start');
+      }
       pushToast('Task added to your list');
       return true;
     } catch (err: unknown) {
@@ -112,14 +162,24 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
-    const ok = await createTaskByTitle(newTitle);
-    if (ok) setNewTitle('');
+    const ok = await createTaskWithOptions(newTitle, {
+      priority: newPriority,
+      deadline: newDeadline.trim() ? newDeadline.trim() : null,
+    });
+    if (ok) {
+      setNewTitle('');
+      setNewDeadline('');
+      setNewPriority('medium');
+    }
   }
 
   async function handleToggle(id: string) {
     try {
       const updated = await api.toggleTask(id);
       setTasks((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      if (updated.completed && preferences.soundEffectsEnabled) {
+        studyAudio.playChime('complete');
+      }
       pushToast(
         updated.completed ? 'Task marked as completed' : 'Task moved back to pending',
         'info',
@@ -129,9 +189,9 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
     }
   }
 
-  async function handleEdit(id: string, title: string) {
+  async function handleEdit(id: string, title: string, options?: TaskInputOptions) {
     try {
-      const updated = await api.updateTask(id, title);
+      const updated = await api.updateTask(id, title, options);
       setTasks((prev) => prev.map((t) => (t.id === id ? updated : t)));
       pushToast('Task updated');
     } catch (err: unknown) {
@@ -144,36 +204,69 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
     setDeleteTarget(target);
   }
 
-  async function confirmDelete() {
-    if (!deleteTarget) return;
-    const id = deleteTarget.id;
-    setDeleteTarget(null);
+  async function deleteTaskDirect(id: string): Promise<boolean> {
     try {
       await api.deleteTask(id);
       setTasks((prev) => prev.filter((t) => t.id !== id));
       pushToast('Task deleted', 'info');
+      return true;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to delete task.');
+      return false;
+    }
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    const id = deleteTarget.id;
+    setDeleteTarget(null);
+    await deleteTaskDirect(id);
+  }
+
+  async function handleSavePreferences(nextPrefs: UserPreferences): Promise<boolean> {
+    if (!api.savePreferences) {
+      setPreferences(nextPrefs);
+      return true;
+    }
+    setSavingPrefs(true);
+    setError('');
+    try {
+      const saved = await api.savePreferences(nextPrefs);
+      setPreferences(saved);
+      pushToast('Preferences saved');
+      return true;
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save preferences.');
+      return false;
+    } finally {
+      setSavingPrefs(false);
     }
   }
 
   function handleSearchChange(query: string) {
     setSearchQuery(query);
-    if (query.trim() && activeView === 'dashboard') {
+    if (query.trim() && activeView !== 'tasks') {
       setActiveView('tasks');
     }
+  }
+
+  function openNewTaskModal(presetDeadline: string | null = null) {
+    setModalInitialDeadline(presetDeadline);
+    setNewTaskModalOpen(true);
   }
 
   const totalCount = tasks.length;
   const remaining = tasks.filter((t) => !t.completed).length;
   const completedCount = totalCount - remaining;
+  const overdueCount = tasks.filter((t) => isTaskOverdue(t)).length;
 
   const filteredTasks = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
 
     const filtered = tasks.filter((task) => {
-      if (activeView === 'pending' && task.completed) return false;
-      if (activeView === 'completed' && !task.completed) return false;
+      if (statusFilter === 'pending' && task.completed) return false;
+      if (statusFilter === 'completed' && !task.completed) return false;
+      if (priorityFilter !== 'all' && (task.priority ?? 'medium') !== priorityFilter) return false;
       if (query && !task.title.toLowerCase().includes(query)) return false;
       return true;
     });
@@ -185,19 +278,50 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
       sorted.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     } else if (sortBy === 'alpha') {
       sorted.sort((a, b) => a.title.localeCompare(b.title));
+    } else if (sortBy === 'priority') {
+      sorted.sort((a, b) => getPriorityRank(b.priority) - getPriorityRank(a.priority));
+    } else if (sortBy === 'deadline') {
+      sorted.sort((a, b) => {
+        const ak = parseDeadlineKey(a.deadline) ?? '9999-12-31';
+        const bk = parseDeadlineKey(b.deadline) ?? '9999-12-31';
+        return ak.localeCompare(bk);
+      });
     }
     return sorted;
-  }, [tasks, activeView, searchQuery, sortBy]);
+  }, [tasks, statusFilter, priorityFilter, searchQuery, sortBy]);
+
+  // Dedicated full-screen Thank You experience when selected
+  if (activeView === 'thankyou') {
+    return (
+      <div className={preferences.reducedMotion ? 'reduced-motion' : undefined}>
+        <ThankYouView
+          completedCount={completedCount}
+          totalCount={totalCount}
+          initialVoiceName={preferences.preferredVoiceName}
+          initialAmbientEnabled={preferences.ambientSoundEnabled}
+          initialSfxEnabled={preferences.soundEffectsEnabled}
+          onBackToDashboard={() => setActiveView('dashboard')}
+        />
+      </div>
+    );
+  }
 
   return (
-    <div className="workspace-shell">
+    <div className={`workspace-shell${preferences.reducedMotion ? ' reduced-motion' : ''}`}>
+      <div className="cosmic-backdrop cosmic-backdrop--subtle" aria-hidden="true">
+        <div className="aurora-orb aurora-orb--indigo" />
+        <div className="aurora-orb aurora-orb--purple" />
+      </div>
+
       <Sidebar
         activeView={activeView}
         onSelectView={setActiveView}
         totalCount={totalCount}
         pendingCount={remaining}
         completedCount={completedCount}
+        overdueCount={overdueCount}
         username={username}
+        displayName={preferences.displayName}
         onSignOut={onSignOut}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -209,11 +333,11 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
           searchQuery={searchQuery}
           onSearchChange={handleSearchChange}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onOpenNewTaskModal={() => setNewTaskModalOpen(true)}
+          onOpenNewTaskModal={() => openNewTaskModal(null)}
+          onOpenVoice={() => setActiveView('voice')}
         />
 
         <main className="workspace-content">
-          {/* Error banner */}
           {error && (
             <div className="error-banner" role="alert">
               <div className="error-banner-left">
@@ -221,11 +345,7 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
                 <span>{error}</span>
               </div>
               <div className="error-banner-actions">
-                <button
-                  type="button"
-                  className="btn btn-sm btn-secondary"
-                  onClick={loadTasks}
-                >
+                <button type="button" className="btn btn-sm btn-secondary" onClick={loadWorkspace}>
                   <RefreshIcon size={14} />
                   <span>Retry</span>
                 </button>
@@ -260,21 +380,62 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
             <DashboardView
               tasks={tasks}
               username={username}
+              displayName={preferences.displayName}
+              dailyGoal={preferences.dailyGoal}
               newTitle={newTitle}
+              newPriority={newPriority}
+              newDeadline={newDeadline}
               adding={adding}
               maxLength={MAX_TITLE_LENGTH}
               onNewTitleChange={setNewTitle}
+              onNewPriorityChange={setNewPriority}
+              onNewDeadlineChange={setNewDeadline}
               onAddSubmit={handleAdd}
               onToggle={handleToggle}
               onEdit={handleEdit}
               onDelete={requestDelete}
               onNavigate={setActiveView}
             />
+          ) : activeView === 'calendar' ? (
+            <CalendarView
+              tasks={tasks}
+              onToggle={handleToggle}
+              onEdit={handleEdit}
+              onDelete={requestDelete}
+              onAddForDate={(dateKey) => openNewTaskModal(dateKey)}
+            />
+          ) : activeView === 'analytics' ? (
+            <AnalyticsView tasks={tasks} dailyGoal={preferences.dailyGoal} />
+          ) : activeView === 'voice' ? (
+            <VoiceAssistantView
+              tasks={tasks}
+              voiceEnabled={preferences.voiceEnabled}
+              soundEffectsEnabled={preferences.soundEffectsEnabled}
+              preferredVoiceName={preferences.preferredVoiceName}
+              onCreateTask={createTaskWithOptions}
+              onDeleteTaskDirect={deleteTaskDirect}
+            />
+          ) : activeView === 'settings' ? (
+            <SettingsView
+              preferences={preferences}
+              saving={savingPrefs}
+              onSavePreferences={handleSavePreferences}
+            />
+          ) : activeView === 'profile' ? (
+            <ProfileView
+              username={username}
+              tasks={tasks}
+              preferences={preferences}
+              saving={savingPrefs}
+              onSavePreferences={handleSavePreferences}
+              onNavigate={setActiveView}
+              onSignOut={onSignOut}
+            />
           ) : (
             <div className="tasks-workspace">
-              {/* Add task card */}
+              {/* Add Task Card */}
               <section className="panel-card">
-                <form onSubmit={handleAdd} className="add-task-form">
+                <form onSubmit={handleAdd} className="quick-add-grid">
                   <div className="add-task-input-wrap">
                     <input
                       type="text"
@@ -290,74 +451,107 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
                       {newTitle.length}/{MAX_TITLE_LENGTH}
                     </span>
                   </div>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={adding || !newTitle.trim()}
-                  >
-                    {adding ? (
-                      <>
-                        <span className="spinner spinner--sm" aria-hidden="true" />
-                        Adding…
-                      </>
-                    ) : (
-                      <>
-                        <PlusIcon size={16} />
-                        <span>Add task</span>
-                      </>
-                    )}
-                  </button>
+
+                  <div className="quick-add-row">
+                    <select
+                      value={newPriority}
+                      onChange={(e) => setNewPriority(e.target.value as TaskPriority)}
+                      className="select-control"
+                      aria-label="New task priority"
+                      disabled={adding}
+                    >
+                      <option value="high">High Priority</option>
+                      <option value="medium">Medium Priority</option>
+                      <option value="low">Low Priority</option>
+                    </select>
+
+                    <input
+                      type="date"
+                      value={newDeadline}
+                      onChange={(e) => setNewDeadline(e.target.value)}
+                      className="input-control quick-add-date"
+                      aria-label="New task deadline"
+                      disabled={adding}
+                    />
+
+                    <button
+                      type="submit"
+                      className="btn btn-neon"
+                      disabled={adding || !newTitle.trim()}
+                    >
+                      {adding ? (
+                        <>
+                          <span className="spinner spinner--sm" aria-hidden="true" />
+                          Adding…
+                        </>
+                      ) : (
+                        <>
+                          <PlusIcon size={16} />
+                          <span>Add Task</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </form>
               </section>
 
-              {/* Toolbar: status tabs, sort, list/table toggle */}
+              {/* Toolbar: status tabs, priority filter, sort, list/table toggle */}
               <div className="tasks-toolbar">
                 <div className="filter-tabs" role="tablist" aria-label="Filter tasks by status">
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={activeView === 'tasks'}
-                    className={`filter-tab${activeView === 'tasks' ? ' filter-tab--active' : ''}`}
-                    onClick={() => setActiveView('tasks')}
+                    aria-selected={statusFilter === 'all'}
+                    className={`filter-tab${statusFilter === 'all' ? ' filter-tab--active' : ''}`}
+                    onClick={() => setStatusFilter('all')}
                   >
                     All <span className="filter-tab-count">{totalCount}</span>
                   </button>
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={activeView === 'pending'}
-                    className={`filter-tab${activeView === 'pending' ? ' filter-tab--active' : ''}`}
-                    onClick={() => setActiveView('pending')}
+                    aria-selected={statusFilter === 'pending'}
+                    className={`filter-tab${statusFilter === 'pending' ? ' filter-tab--active' : ''}`}
+                    onClick={() => setStatusFilter('pending')}
                   >
                     Pending <span className="filter-tab-count">{remaining}</span>
                   </button>
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={activeView === 'completed'}
-                    className={`filter-tab${activeView === 'completed' ? ' filter-tab--active' : ''}`}
-                    onClick={() => setActiveView('completed')}
+                    aria-selected={statusFilter === 'completed'}
+                    className={`filter-tab${statusFilter === 'completed' ? ' filter-tab--active' : ''}`}
+                    onClick={() => setStatusFilter('completed')}
                   >
                     Completed <span className="filter-tab-count">{completedCount}</span>
                   </button>
                 </div>
 
                 <div className="toolbar-controls">
-                  <div className="select-wrap">
-                    <label htmlFor="sort-tasks" className="sr-only">
-                      Sort tasks
-                    </label>
-                    <select
-                      id="sort-tasks"
-                      className="select-control"
-                      value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value as TaskSort)}
-                    >
-                      <option value="newest">Newest first</option>
-                      <option value="oldest">Oldest first</option>
-                      <option value="alpha">Title (A–Z)</option>
-                    </select>
-                  </div>
+                  <select
+                    aria-label="Filter by priority"
+                    className="select-control"
+                    value={priorityFilter}
+                    onChange={(e) => setPriorityFilter(e.target.value as TaskFilterPriority)}
+                  >
+                    <option value="all">All Priorities</option>
+                    <option value="high">High Priority</option>
+                    <option value="medium">Medium Priority</option>
+                    <option value="low">Low Priority</option>
+                  </select>
+
+                  <select
+                    aria-label="Sort tasks"
+                    className="select-control"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as TaskSort)}
+                  >
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                    <option value="deadline">Soonest deadline</option>
+                    <option value="priority">Highest priority</option>
+                    <option value="alpha">Title (A–Z)</option>
+                  </select>
 
                   <div className="view-toggle" role="group" aria-label="Layout mode">
                     <button
@@ -384,35 +578,38 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
                 </div>
               </div>
 
-              {/* Empty states vs Task list / table */}
               {totalCount === 0 ? (
                 <div className="panel-card empty-state-box">
                   <EmptyTasksIllustration />
                   <h4>No tasks yet</h4>
-                  <p>Add your first task above or click New Task to start organizing your coursework.</p>
+                  <p>Add your first task above or use the Voice Assistant to create tasks hands-free.</p>
                 </div>
               ) : filteredTasks.length === 0 ? (
                 <div className="panel-card empty-state-box">
-                  {searchQuery.trim() ? (
+                  {searchQuery.trim() || priorityFilter !== 'all' ? (
                     <>
                       <div className="empty-search-icon">
                         <SearchIcon size={24} />
                       </div>
                       <h4>No matching tasks</h4>
-                      <p>No tasks matched &ldquo;{searchQuery.trim()}&rdquo;. Try a different keyword or clear the search.</p>
+                      <p>No tasks matched your active filters. Try clearing your search or priority filter.</p>
                       <button
                         type="button"
                         className="btn btn-sm btn-secondary"
-                        onClick={() => setSearchQuery('')}
+                        onClick={() => {
+                          setSearchQuery('');
+                          setPriorityFilter('all');
+                          setStatusFilter('all');
+                        }}
                       >
-                        Clear search
+                        Reset filters
                       </button>
                     </>
-                  ) : activeView === 'pending' ? (
+                  ) : statusFilter === 'pending' ? (
                     <>
                       <AllDoneIllustration />
                       <h4>All tasks complete!</h4>
-                      <p>You have no pending tasks left. Enjoy your progress or add a new study goal.</p>
+                      <p>You have zero pending tasks remaining.</p>
                     </>
                   ) : (
                     <>
@@ -450,9 +647,7 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
                       Showing <strong>{filteredTasks.length}</strong> of <strong>{totalCount}</strong> task{totalCount !== 1 ? 's' : ''}
                     </span>
                     <span className="summary-pill">
-                      {remaining === 0
-                        ? 'All tasks complete'
-                        : `${remaining} remaining`}
+                      {remaining === 0 ? 'All tasks complete' : `${remaining} remaining`}
                     </span>
                   </div>
                 </>
@@ -476,16 +671,20 @@ export default function TaskManager({ api, username, onSignOut }: Props) {
         onCancel={() => setDeleteTarget(null)}
       />
 
-      {/* Quick-add modal dialog from navbar */}
+      {/* Quick-add modal dialog */}
       <TaskModal
         open={newTaskModalOpen}
         maxLength={MAX_TITLE_LENGTH}
         submitting={adding}
-        onSubmit={createTaskByTitle}
-        onClose={() => setNewTaskModalOpen(false)}
+        initialDeadline={modalInitialDeadline}
+        onSubmit={createTaskWithOptions}
+        onClose={() => {
+          setNewTaskModalOpen(false);
+          setModalInitialDeadline(null);
+        }}
       />
 
-      {/* Toast feedback stack */}
+      {/* Toast stack */}
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite" aria-atomic="true">
           {toasts.map((toast) => (

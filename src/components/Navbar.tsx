@@ -1,6 +1,6 @@
 import React from 'react';
 import type { NavView } from '../types';
-import { CloseIcon, MenuIcon, PlusIcon, SearchIcon } from './Icons';
+import { CloseIcon, MenuIcon, MicIcon, PlusIcon, SearchIcon } from './Icons';
 
 interface Props {
   activeView: NavView;
@@ -8,24 +8,41 @@ interface Props {
   onSearchChange: (q: string) => void;
   onOpenMobileMenu: () => void;
   onOpenNewTaskModal: () => void;
+  onOpenVoice: () => void;
 }
 
 const VIEW_META: Record<NavView, { title: string; subtitle: string }> = {
   dashboard: {
     title: 'Dashboard',
-    subtitle: 'Overview of your coursework, milestones, and daily progress',
+    subtitle: 'Your daily command center for coursework, goals, and momentum',
   },
   tasks: {
-    title: 'All Tasks',
-    subtitle: 'Manage, organize, and update every task in one workspace',
+    title: 'My Tasks',
+    subtitle: 'Manage priorities, deadlines, and task status in list or table view',
   },
-  pending: {
-    title: 'Pending Tasks',
-    subtitle: 'Focus on assignments and study items waiting to be completed',
+  calendar: {
+    title: 'Calendar & Deadlines',
+    subtitle: 'Track upcoming due dates, overdue tasks, and important reminders',
   },
-  completed: {
-    title: 'Completed Tasks',
-    subtitle: 'Review everything you have accomplished so far',
+  analytics: {
+    title: 'Study Analytics',
+    subtitle: 'Monitor weekly productivity, completion trends, and priority balance',
+  },
+  voice: {
+    title: 'AI Voice Assistant',
+    subtitle: 'Speak commands or type questions to manage your real StudyFlow tasks',
+  },
+  thankyou: {
+    title: 'Session Wrap-Up',
+    subtitle: 'Celebrate your progress with motivational quotes and layered audio',
+  },
+  settings: {
+    title: 'Settings',
+    subtitle: 'Customize your study goals, motion preferences, and audio controls',
+  },
+  profile: {
+    title: 'Student Profile',
+    subtitle: 'Your account identity, display name, and productivity summary',
   },
 };
 
@@ -35,6 +52,7 @@ export default function Navbar({
   onSearchChange,
   onOpenMobileMenu,
   onOpenNewTaskModal,
+  onOpenVoice,
 }: Props) {
   const meta = VIEW_META[activeView];
 
@@ -80,7 +98,18 @@ export default function Navbar({
 
         <button
           type="button"
-          className="btn btn-primary navbar-new-btn"
+          className="btn btn-glass navbar-voice-btn"
+          onClick={onOpenVoice}
+          title="Open Voice Assistant"
+          aria-label="Open Voice Assistant"
+        >
+          <MicIcon size={16} />
+          <span className="btn-label-desktop">Voice</span>
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-neon navbar-new-btn"
           onClick={onOpenNewTaskModal}
         >
           <PlusIcon size={16} />

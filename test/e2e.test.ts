@@ -161,6 +161,44 @@ test('tasks: delete removes task', async () => {
   assert.ok(!after.some((t) => t.id === task.id));
 });
 
+test('tasks: create and update preserve priority and deadline', async () => {
+  const created = await api.createTask('Java Assignment', {
+    priority: 'high',
+    deadline: '2026-12-20',
+  });
+  assert.strictEqual(created.priority, 'high');
+  assert.strictEqual(created.deadline, '2026-12-20');
+
+  const updated = await api.updateTask(created.id, 'Java Assignment Final', {
+    priority: 'low',
+    deadline: '2026-12-22',
+  });
+  assert.strictEqual(updated.title, 'Java Assignment Final');
+  assert.strictEqual(updated.priority, 'low');
+  assert.strictEqual(updated.deadline, '2026-12-22');
+
+  await api.deleteTask(created.id);
+});
+
+test('profile and preferences: persist per-user settings', async () => {
+  const profile = await api.getProfile();
+  assert.strictEqual(profile.username, 'student@example.com');
+
+  const saved = await api.savePreferences({
+    displayName: 'Alex',
+    dailyGoal: 7,
+    voiceEnabled: true,
+    soundEffectsEnabled: false,
+  });
+  assert.strictEqual(saved.displayName, 'Alex');
+  assert.strictEqual(saved.dailyGoal, 7);
+  assert.strictEqual(saved.soundEffectsEnabled, false);
+
+  const loaded = await api.getPreferences();
+  assert.strictEqual(loaded.displayName, 'Alex');
+  assert.strictEqual(loaded.dailyGoal, 7);
+});
+
 // ─── User isolation ───────────────────────────────────────────────────────────
 
 test('tasks: second user cannot see first user tasks', async () => {
