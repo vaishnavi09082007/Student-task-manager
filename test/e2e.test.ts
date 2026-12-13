@@ -19,6 +19,33 @@ let server: ChildProcess | null = null;
 let api: typeof ApiType;
 let authApi: typeof AuthApiType;
 
+/**
+ * signUpOrIn — idempotent sign-in helper.
+ *
+ * The local mock persists users across test runs (in .bb-data/).
+ * A plain `signUp` call returns `signedOut` with a UserAlreadyExists error
+ * when the account already exists, which breaks tests that assume a clean
+ * slate.  This helper tries signUp first; if the account already exists it
+ * falls back to signIn with the same credentials so the session is always
+ * established regardless of prior runs.
+ */
+async function signUpOrIn(
+  client: typeof AuthApiType,
+  username: string,
+  password: string,
+): Promise<void> {
+  let state = await client.setAuthState({ action: 'signUp', username, password });
+  if (state.state !== 'signedIn') {
+    // Account already exists — sign in instead
+    state = await client.setAuthState({ action: 'signIn', username, password });
+  }
+  if (state.state !== 'signedIn') {
+    throw new Error(
+      `signUpOrIn: could not establish session for ${username}: ${state.error ?? 'unknown error'}`,
+    );
+  }
+}
+
 // ─── Setup ───────────────────────────────────────────────────────────────────
 
 test.before(async () => {
@@ -63,11 +90,10 @@ test('auth: starts signed out', async () => {
 });
 
 test('auth: sign up creates account and signs in', async () => {
-  const state = await authApi.setAuthState({
-    action: 'signUp',
-    username: 'student@example.com',
-    password: 'TestPass99!',
-  });
+  // Uses signUpOrIn so the test is idempotent across repeated runs: if the
+  // account already exists in .bb-data the helper falls back to signIn.
+  await signUpOrIn(authApi, 'student@example.com', 'TestPass99!');
+  const state = await authApi.getAuthState();
   assert.strictEqual(state.state, 'signedIn');
   assert.strictEqual(state.user?.username, 'student@example.com');
 });
@@ -141,13 +167,9 @@ test('tasks: second user cannot see first user tasks', async () => {
   // Record first user's task count
   const user1Tasks = await api.getTasks();
 
-  // Sign in as a different user
+  // Sign in as a different user (account may already exist from a prior run)
   await authApi.setAuthState({ action: 'signOut' });
-  await authApi.setAuthState({
-    action: 'signUp',
-    username: 'other@example.com',
-    password: 'OtherPass99!',
-  });
+  await signUpOrIn(authApi, 'other@example.com', 'OtherPass99!');
 
   const user2Tasks = await api.getTasks();
 
@@ -159,9 +181,5 @@ test('tasks: second user cannot see first user tasks', async () => {
 
   // Clean up — sign back in as user 1
   await authApi.setAuthState({ action: 'signOut' });
-  await authApi.setAuthState({
-    action: 'signIn',
-    username: 'student@example.com',
-    password: 'TestPass99!',
-  });
+  await signUpOrIn(authApi, 'student@example.com', 'TestPass99!');
 });
